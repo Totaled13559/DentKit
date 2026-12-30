@@ -1,0 +1,13 @@
+{
+  "name": "dentkit",
+  "version": "1.0.0",
+  "description": "Crash dents for three.js. Hit any mesh, repair it, save it. One small file, no dependencies.",
+  "type": "module",
+  "main": "dentkit.js",
+  "exports": "./dentkit.js",
+  "files": ["dentkit.js"],
+  "scripts": { "test": "node --test test.js" },
+  "keywords": ["three", "threejs", "dent", "damage", "deformation", "crash", "car", "game"],
+  "license": "MIT",
+  "devDependencies": { "three": "^0.188.0" }
+}

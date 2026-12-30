@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>DentKit demo</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #c9d2d6; color: #14191c; font: 500 16px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif; -webkit-user-select: none; user-select: none; -webkit-tap-highlight-color: transparent; }
+  canvas { position: fixed; inset: 0; display: block; touch-action: none; }
+  header { position: fixed; left: 0; right: 0; top: 0; padding: calc(18px + env(safe-area-inset-top)) 20px 0; pointer-events: none; }
+  h1 { margin: 0; font-size: 26px; font-weight: 750; letter-spacing: -.02em; }
+  header p { margin: 2px 0 0; color: #3c484e; }
+  footer { position: fixed; left: 0; right: 0; bottom: 0; display: flex; gap: 10px; align-items: center; justify-content: center; flex-wrap: wrap; padding: 0 16px calc(20px + env(safe-area-inset-bottom)); }
+  .group { display: flex; background: #fff; border-radius: 12px; padding: 4px; }
+  button { font: inherit; font-weight: 650; color: inherit; border: 0; background: none; min-height: 44px; padding: 0 16px; border-radius: 9px; cursor: pointer; }
+  .group button[aria-pressed="true"] { background: #14191c; color: #fff; }
+  #repair { background: #14191c; color: #fff; border-radius: 12px; min-height: 52px; padding: 0 20px; }
+  #repair:disabled { opacity: .4; }
+  button:focus-visible { outline: 3px solid #1f6feb; outline-offset: 2px; }
+  #meter { flex-basis: 100%; text-align: center; font-variant-numeric: tabular-nums; }
+  #error { position: fixed; inset: 0; display: grid; place-items: center; text-align: center; padding: 30px; }
+  #error[hidden] { display: none; }
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.188.0/examples/jsm/"}}</script>
+</head>
+<body>
+<header><h1>DentKit</h1><p>Tap the car to hit it. Drag to look around.</p></header>
+<footer>
+  <div id="meter" aria-live="polite">Damage 0%</div>
+  <div class="group" role="group" aria-label="Hit size">
+    <button data-size="small" aria-pressed="false">Small</button>
+    <button data-size="medium" aria-pressed="true">Medium</button>
+    <button data-size="big" aria-pressed="false">Big</button>
+  </div>
+  <button id="repair" disabled>Repair</button>
+</footer>
+<div id="error" hidden>The 3D view couldn't load. Check your internet connection and reload the page.</div>
+
+<script type="module">
+let THREE, OrbitControls, RoomEnvironment, RoundedBoxGeometry, mergeVertices, Dents;
+try {
+  [THREE, { OrbitControls }, { RoomEnvironment }, { RoundedBoxGeometry }, { mergeVertices }, { Dents }] = await Promise.all([
+    import('three'),
+    import('three/addons/controls/OrbitControls.js'),
+    import('three/addons/environments/RoomEnvironment.js'),
+    import('three/addons/geometries/RoundedBoxGeometry.js'),
+    import('three/addons/utils/BufferGeometryUtils.js'),
+    import('./dentkit.js'),
+  ]);
+} catch (e) { document.getElementById('error').hidden = false; throw e; }
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+document.body.prepend(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color('#c9d2d6');
+scene.fog = new THREE.Fog('#c9d2d6', 14, 34);
+scene.environment = new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture;
+scene.environmentIntensity = 0.75;
+const camera = new THREE.PerspectiveCamera(38, 1, 0.1, 80);
+const controls = new OrbitControls(camera, renderer.domElement);
+Object.assign(controls, { enableDamping: true, enablePan: false, minDistance: 4, maxDistance: 16, maxPolarAngle: 1.5 });
+controls.target.set(0, 0.62, 0);
+const sun = new THREE.DirectionalLight('#fff4e2', 2.4);
+sun.position.set(4, 8, 5);
+sun.castShadow = true;
+sun.shadow.mapSize.set(1024, 1024);
+Object.assign(sun.shadow.camera, { left: -5, right: 5, top: 5, bottom: -5 });
+sun.shadow.normalBias = 0.03;
+scene.add(sun);
+const ground = new THREE.Mesh(new THREE.CircleGeometry(40, 48), new THREE.MeshStandardMaterial({ color: '#b4bfc4', roughness: 0.95 }));
+ground.rotation.x = -Math.PI / 2;
+ground.receiveShadow = true;
+scene.add(ground);
+
+// ---- the car: plain boxes pushed into shape. Lots of points, because dents need points to move.
+function shaped(w, h, d, sx, sy, sz, shape) {
+  let g = new THREE.BoxGeometry(w, h, d, sx, sy, sz);
+  g.deleteAttribute('uv');
+  g.deleteAttribute('normal');
+  g = mergeVertices(g, 1e-4);
+  const p = g.attributes.position, v = new THREE.Vector3();
+  for (let i = 0; i < p.count; i++) {
+    v.fromBufferAttribute(p, i);
+    shape(v, v.x / (w / 2), v.y / (h / 2), v.z / (d / 2));
+    p.setXYZ(i, v.x, v.y, v.z);
+  }
+  g.computeVertexNormals();
+  return g;
+}
+const paint = new THREE.MeshPhysicalMaterial({ color: '#d8462b', roughness: 0.38, metalness: 0.25, clearcoat: 1, clearcoatRoughness: 0.12 });
+const dark = new THREE.MeshStandardMaterial({ color: '#15191b', roughness: 0.7 });
+const glass = new THREE.MeshPhysicalMaterial({ color: '#0d1417', roughness: 0.06, metalness: 0.2, clearcoat: 1 });
+const chrome = new THREE.MeshStandardMaterial({ color: '#dfe5e8', roughness: 0.18, metalness: 1 });
+const car = new THREE.Group();
+scene.add(car);
+const add = (geometry, material, x, y, z, name = 'panel') => {
+  const m = new THREE.Mesh(geometry, material);
+  m.position.set(x, y, z);
+  m.name = name;
+  m.castShadow = m.receiveShadow = true;
+  car.add(m);
+  return m;
+};
+const soft = (n) => Math.sign(n) * Math.pow(Math.abs(n), 6);
+const body = shaped(4.3, 0.66, 1.8, 96, 18, 44, (v, a, b, c) => {
+  v.z *= 1 - 0.1 * a ** 4 - 0.07 * Math.max(0, b) ** 2;      // narrower at the ends and top
+  v.x -= 0.16 * soft(a) * c * c + 0.05 * soft(a) * b * b;     // rounded bumpers
+  if (b > 0) v.y -= b * (0.1 * Math.max(0, a - 0.1) ** 1.5 + 0.05 * Math.max(0, -a - 0.4) + 0.05 * c ** 6); // sloping hood
+  if (b < 0) v.z *= 1 - 0.06 * b * b;
+  for (const wx of [1.32, -1.32]) {                           // wheel arches
+    const r = Math.hypot(v.x - wx, v.y + 0.3);
+    if (Math.abs(c) > 0.86 && r < 0.47) v.z += Math.sign(c) * 0.05 * Math.sin((r / 0.47) * Math.PI);
+  }
+});
+add(body, paint, 0, 0.66, 0);
+const cabin = (v, a, b, c) => {
+  const up = (b + 1) / 2;
+  v.x = v.x * (1 - 0.3 * up) - 0.12 * up - 0.08 * soft(a) * c * c;
+  v.z *= 1 - 0.2 * up - 0.04 * a * a;
+};
+add(shaped(2.3, 0.56, 1.58, 40, 12, 28, cabin), glass, -0.2, 1.2, 0, 'glass');
+add(shaped(1.56, 0.09, 1.28, 36, 3, 30, (v, a, b, c) => { v.y -= 0.05 * a * a + 0.04 * c * c; v.x -= 0.05 * soft(a) * c * c; }), paint, -0.32, 1.51, 0);
+for (const s of [1, -1]) {
+  add(new RoundedBoxGeometry(0.1, 0.13, 0.42, 3, 0.04), new THREE.MeshStandardMaterial({ color: '#fff', emissive: '#fff6df', emissiveIntensity: 0.9 }), 2.0, 0.76, s * 0.55, 'lamp');
+  add(new RoundedBoxGeometry(0.08, 0.12, 0.46, 3, 0.04), new THREE.MeshStandardMaterial({ color: '#7c0f0f', emissive: '#c81e1e', emissiveIntensity: 0.6 }), -2.04, 0.78, s * 0.52, 'lamp');
+  for (const x of [1.32, -1.32]) {
+    const tyre = add(new THREE.CylinderGeometry(0.37, 0.37, 0.27, 40), dark, x, 0.37, s * 0.83, 'wheel');
+    tyre.rotation.x = Math.PI / 2;
+    const rim = add(new THREE.CylinderGeometry(0.23, 0.23, 0.29, 32), chrome, x, 0.37, s * 0.83, 'wheel');
+    rim.rotation.x = Math.PI / 2;
+  }
+}
+add(new RoundedBoxGeometry(0.1, 0.16, 0.95, 3, 0.04), dark, 2.02, 0.5, 0, 'lamp');
+
+// ---- this is all DentKit needs
+const dents = new Dents(car, {
+  maxDepth: 0.4,
+  crumple: 0.6,
+  exclude: (mesh) => mesh.name !== 'panel',
+  onHit: showDamage,
+});
+
+const SIZES = { small: [0.09, 0.36, 0.1], medium: [0.19, 0.62, 0.18], big: [0.32, 1.05, 0.32] }; // depth, radius, ball
+let size = 'medium';
+const meter = document.getElementById('meter'), repair = document.getElementById('repair');
+function showDamage() {
+  const n = dents.damage;
+  meter.textContent = `Damage ${n > 0 ? Math.max(1, Math.round(n * 100)) : 0}%`;
+  repair.disabled = !dents.hits.length;
+}
+document.querySelectorAll('[data-size]').forEach((b) => b.addEventListener('click', () => {
+  size = b.dataset.size;
+  document.querySelectorAll('[data-size]').forEach((o) => o.setAttribute('aria-pressed', String(o === b)));
+}));
+repair.addEventListener('click', () => { dents.repair(); showDamage(); });
+
+// ---- throw a steel ball where you tap
+const balls = [], ballGeometry = new THREE.SphereGeometry(1, 28, 20), ray = new THREE.Raycaster();
+let shake = 0;
+function throwAt(x, y) {
+  ray.setFromCamera(new THREE.Vector2((x / innerWidth) * 2 - 1, 1 - (y / innerHeight) * 2), camera);
+  const found = ray.intersectObject(car, true)[0];
+  if (!found) return;
+  const [depth, radius, r] = SIZES[size];
+  const mesh = new THREE.Mesh(ballGeometry, chrome);
+  mesh.scale.setScalar(r);
+  mesh.castShadow = true;
+  scene.add(mesh);
+  const from = camera.position.clone().addScaledVector(ray.ray.direction, 1.2);
+  from.y -= 0.5;
+  balls.push({ mesh, r, depth, radius, from, to: found.point.clone(), dir: found.point.clone().sub(from).normalize(), t: 0, hit: false, speed: new THREE.Vector3() });
+}
+let down = null;
+renderer.domElement.addEventListener('pointerdown', (e) => { down = e.isPrimary ? [e.clientX, e.clientY] : null; });
+renderer.domElement.addEventListener('pointerup', (e) => {
+  if (down && Math.hypot(e.clientX - down[0], e.clientY - down[1]) < 8) throwAt(e.clientX, e.clientY);
+  down = null;
+});
+function moveBalls(dt) {
+  for (let i = balls.length - 1; i >= 0; i--) {
+    const b = balls[i];
+    b.t += dt;
+    if (!b.hit) {
+      const k = Math.min(1, b.t / 0.16);
+      b.mesh.position.lerpVectors(b.from, b.to, k).addScaledVector(b.dir, -b.r * k);
+      if (k === 1) {
+        b.hit = true;
+        dents.hit(b.to, b.dir, b.depth, b.radius);
+        b.speed.copy(b.dir).multiplyScalar(-2.4).add(new THREE.Vector3(0, 2, 0));
+        shake = b.depth;
+      }
+    } else {
+      b.speed.y -= 11 * dt;
+      b.mesh.position.addScaledVector(b.speed, dt);
+      if (b.mesh.position.y < b.r) { b.mesh.position.y = b.r; b.speed.y = Math.abs(b.speed.y) * 0.4; b.speed.x *= 0.8; b.speed.z *= 0.8; }
+      if (b.t > 2.2) b.mesh.scale.setScalar(Math.max(0.001, b.r * (1 - (b.t - 2.2) * 4)));
+      if (b.t > 2.45) { scene.remove(b.mesh); balls.splice(i, 1); }
+    }
+  }
+  shake *= Math.exp(-dt * 7);
+  car.position.y = Math.sin(performance.now() / 22) * shake * 0.12;
+  car.rotation.x = Math.sin(performance.now() / 34) * shake * 0.06;
+}
+let placed = false;
+function resize() {
+  renderer.setSize(innerWidth, innerHeight);
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  if (!placed && innerWidth) { // stand far enough back to fit the car on a narrow phone
+    camera.position.set(0.72, 0.36, 0.72).normalize().multiplyScalar(innerWidth < innerHeight ? 13.5 : 8).add(controls.target);
+    placed = true;
+  }
+}
+addEventListener('resize', resize);
+resize();
+let last = performance.now();
+renderer.setAnimationLoop((now) => {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  moveBalls(dt);
+  controls.update();
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>
